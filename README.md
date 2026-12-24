@@ -10,6 +10,15 @@
     <img src="https://img.shields.io/badge/RAM-~5%20MB-22C55E" alt="Consumo RAM" />
     <img src="https://img.shields.io/badge/Portable-Single%20.exe-38BDF8" alt="Portable" />
   </p>
+  <br />
+  <p>
+    <a href="https://github.com/RocamanMC/RocaMonitor/releases/latest/download/roca-monitor.exe">
+      <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20DESCARGAR%20ROCA--MONITOR.EXE-Windows%20Portable-22C55E?style=for-the-badge&logo=windows" alt="Descargar roca-monitor.exe" height="44" />
+    </a>
+  </p>
+  <p>
+    <sub>Descarga directa (un solo clic, sin instalador) · <a href="https://github.com/RocamanMC/RocaMonitor/releases/latest">Ver notas de la versión</a></sub>
+  </p>
 </div>
 
 ---
