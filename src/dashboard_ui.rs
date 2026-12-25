@@ -7,6 +7,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     FillRect, HFONT, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, IsWindowVisible, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW,
@@ -16,7 +17,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::AppConfig;
-use crate::metrics::{MetricsHistory, SystemMetrics, TopProcess, read_top_processes};
+use crate::metrics::{
+    DiskInfo, GpuSampler, GpuStats, MetricsHistory, SystemMetrics, TopProcess, read_fixed_disks,
+    read_top_processes,
+};
 use crate::tray::{
     WM_DASHBOARD_CLOSED, WM_SHOW_SETTINGS, copy_summary_to_clipboard, format_rate,
     open_resource_monitor, open_task_manager, to_wide,
@@ -33,6 +37,7 @@ enum DashAction {
     Resmon,
     Copy,
     Settings,
+    CoreTemp,
 }
 
 struct DashHit {
@@ -40,10 +45,24 @@ struct DashHit {
     action: DashAction,
 }
 
+fn calc_dash_height(has_gpu: bool, disk_count: usize) -> i32 {
+    let mut h = 438;
+    if has_gpu {
+        h += 56;
+    }
+    if disk_count > 0 {
+        h += 26 + (disk_count as i32) * 18 + 10;
+    }
+    h
+}
+
 struct DashState {
     parent_hwnd: HWND,
     cfg: AppConfig,
     metrics: SystemMetrics,
+    gpu_sampler: Option<GpuSampler>,
+    gpu: Option<GpuStats>,
+    disks: Vec<DiskInfo>,
     cpu_hist: VecDeque<u8>,
     ram_hist: VecDeque<u8>,
     top_procs: Vec<TopProcess>,
@@ -81,8 +100,11 @@ impl DashboardWindow {
             };
             RegisterClassW(&wc);
 
+            let gpu_sampler = GpuSampler::new();
+            let initial_gpu = gpu_sampler.as_ref().and_then(|s| s.sample());
+            let initial_disks = read_fixed_disks();
             let win_w = 368;
-            let win_h = 438;
+            let win_h = calc_dash_height(gpu_sampler.is_some(), initial_disks.len());
             let mut work = RECT {
                 left: 0,
                 top: 0,
@@ -118,6 +140,9 @@ impl DashboardWindow {
                 parent_hwnd,
                 cfg,
                 metrics: initial,
+                gpu_sampler,
+                gpu: initial_gpu,
+                disks: initial_disks,
                 cpu_hist: VecDeque::new(),
                 ram_hist: VecDeque::new(),
                 top_procs: Vec::new(),
@@ -149,11 +174,12 @@ impl DashboardWindow {
                 bottom: 720,
             };
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
+            let win_h = calc_dash_height(self.state.gpu_sampler.is_some(), self.state.disks.len());
             SetWindowPos(
                 self.hwnd,
                 null_mut(),
                 work.right - 368 - 14,
-                work.bottom - 438 - 14,
+                work.bottom - win_h - 14,
                 0,
                 0,
                 0x0001 | 0x0004, // SWP_NOSIZE | SWP_NOZORDER
@@ -176,6 +202,8 @@ impl DashboardWindow {
         }
         self.state.cfg = *cfg;
         self.state.metrics = m;
+        self.state.gpu = self.state.gpu_sampler.as_ref().and_then(|s| s.sample());
+        self.state.disks = read_fixed_disks();
         self.state.cpu_hist = hist.cpu.clone();
         self.state.ram_hist = hist.ram.clone();
         self.state.top_procs = read_top_processes(3);
@@ -234,6 +262,20 @@ unsafe extern "system" fn dash_wnd_proc(
                     DashAction::Copy => copy_summary_to_clipboard(hwnd, state.metrics),
                     DashAction::Settings => {
                         unsafe { PostMessageW(state.parent_hwnd, WM_SHOW_SETTINGS, 0, 0) };
+                    }
+                    DashAction::CoreTemp => {
+                        let op = to_wide("open");
+                        let url = to_wide("https://www.alcpu.com/CoreTemp/");
+                        unsafe {
+                            ShellExecuteW(
+                                null_mut(),
+                                op.as_ptr(),
+                                url.as_ptr(),
+                                null(),
+                                null(),
+                                SW_SHOW,
+                            );
+                        }
                     }
                 }
             }
@@ -308,15 +350,34 @@ unsafe fn paint_dash(hwnd: HWND, state: &mut DashState) {
     draw_text(
         mem_dc,
         "CPU",
-        RECT { left: pad + 12, top: y + 8, right: pad + 120, bottom: y + 24 },
+        RECT { left: pad + 12, top: y + 8, right: pad + 50, bottom: y + 24 },
         pal.muted,
         state.font_sec,
         DT_LEFT | DT_SINGLELINE,
     );
+    let ct_rect = RECT {
+        left: pad + 12,
+        top: y + card_h - 19,
+        right: pad + 112,
+        bottom: y + card_h - 4,
+    };
+    let ct_hovered = state.hover_idx == Some(state.hits.len());
+    draw_text(
+        mem_dc,
+        "Temp? Core Temp ↗",
+        ct_rect,
+        if ct_hovered { pal.accent } else { pal.muted },
+        state.font_sec,
+        DT_LEFT | DT_SINGLELINE,
+    );
+    state.hits.push(DashHit {
+        rect: ct_rect,
+        action: DashAction::CoreTemp,
+    });
     draw_text(
         mem_dc,
         &format!("{}%", m.cpu_percent),
-        RECT { left: pad + 12, top: y + 26, right: pad + 120, bottom: y + 60 },
+        RECT { left: pad + 12, top: y + 23, right: pad + 110, bottom: y + 54 },
         pal.cpu_col,
         state.font_big,
         DT_LEFT | DT_SINGLELINE,
@@ -361,8 +422,62 @@ unsafe fn paint_dash(hwnd: HWND, state: &mut DashState) {
     );
     y += card_h + 10;
 
-    // Card Red en vivo
+    // Card GPU (solo si hay NVIDIA disponible)
     let mini_h = 46;
+    if let Some(gpu) = state.gpu {
+        draw_round_rect(
+            mem_dc,
+            RECT { left: pad, top: y, right: w - pad, bottom: y + mini_h },
+            10,
+            pal.card,
+            Some(pal.border),
+        );
+        draw_text(
+            mem_dc,
+            "GPU",
+            RECT { left: pad + 12, top: y, right: pad + 60, bottom: y + mini_h },
+            pal.muted,
+            state.font_sec,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let temp_col = match gpu.temp_c {
+            Some(t) if t >= 80 => 0x00_44_44_EF,
+            Some(t) if t >= 65 => 0x00_0B_9E_F5,
+            Some(_) => pal.gpu_col,
+            None => pal.muted,
+        };
+        let gpu_info = if gpu.vram_total_gb > 0.0 {
+            format!(
+                "{}%  ·  {:.1}/{:.1}G",
+                gpu.util_percent, gpu.vram_used_gb, gpu.vram_total_gb
+            )
+        } else {
+            format!("{}%", gpu.util_percent)
+        };
+        draw_text(
+            mem_dc,
+            &gpu_info,
+            RECT { left: pad + 60, top: y, right: w - pad - 68, bottom: y + mini_h },
+            pal.text,
+            state.font_body,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+        let temp_txt = match gpu.temp_c {
+            Some(t) => format!("{}°C", t),
+            None => "--".to_string(),
+        };
+        draw_text(
+            mem_dc,
+            &temp_txt,
+            RECT { left: w - pad - 64, top: y, right: w - pad - 12, bottom: y + mini_h },
+            temp_col,
+            state.font_title,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+        y += mini_h + 10;
+    }
+
+    // Card Red en vivo
     draw_round_rect(
         mem_dc,
         RECT { left: pad, top: y, right: w - pad, bottom: y + mini_h },
@@ -392,6 +507,53 @@ unsafe fn paint_dash(hwnd: HWND, state: &mut DashState) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
     y += mini_h + 10;
+
+    // Discos locales
+    if !state.disks.is_empty() {
+        let disk_h = 26 + (state.disks.len() as i32) * 18;
+        draw_round_rect(
+            mem_dc,
+            RECT { left: pad, top: y, right: w - pad, bottom: y + disk_h },
+            10,
+            pal.card,
+            Some(pal.border),
+        );
+        draw_text(
+            mem_dc,
+            "DISCOS",
+            RECT { left: pad + 12, top: y + 6, right: w - pad - 12, bottom: y + 22 },
+            pal.muted,
+            state.font_sec,
+            DT_LEFT | DT_SINGLELINE,
+        );
+        for (i, d) in state.disks.iter().enumerate() {
+            let dy = y + 24 + (i as i32) * 18;
+            draw_text(
+                mem_dc,
+                &format!("Disco {}:", d.letter),
+                RECT { left: pad + 12, top: dy, right: pad + 90, bottom: dy + 17 },
+                pal.text,
+                state.font_body,
+                DT_LEFT | DT_SINGLELINE,
+            );
+            let col = if d.used_percent >= 90 {
+                0x00_44_44_EF
+            } else if d.used_percent >= 80 {
+                0x00_0B_9E_F5
+            } else {
+                pal.muted
+            };
+            draw_text(
+                mem_dc,
+                &format!("{:.0} / {:.0} GB libres ({}%)", d.free_gb, d.total_gb, d.used_percent),
+                RECT { left: pad + 85, top: dy, right: w - pad - 12, bottom: dy + 17 },
+                col,
+                state.font_body,
+                DT_RIGHT | DT_SINGLELINE,
+            );
+        }
+        y += disk_h + 10;
+    }
 
     // Top 3 procesos por RAM
     let proc_h = 84;

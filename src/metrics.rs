@@ -1,12 +1,17 @@
 use std::collections::{HashMap, VecDeque};
-use std::mem::size_of;
+use std::ffi::c_void;
+use std::mem::{size_of, transmute};
 use std::ptr::{null, null_mut};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, FreeLibrary, HMODULE,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFROW, MIB_IFTABLE};
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCloseQuery,
     PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
@@ -525,4 +530,461 @@ fn read_network_octets() -> (u64, u64) {
         }
         (total_in, total_out)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GpuStats {
+    pub temp_c: Option<u32>,
+    pub util_percent: u8,
+    pub vram_used_gb: f32,
+    pub vram_total_gb: f32,
+}
+
+#[repr(C)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+#[repr(C)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+type FnNvmlShutdown = unsafe extern "C" fn() -> i32;
+type FnNvmlGetTemp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+type FnNvmlGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+type FnNvmlGetMem = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
+
+/// Lector bajo demanda de GPU NVIDIA vía `nvml.dll`.
+/// Se carga al abrir el Dashboard y se descarga por completo en `Drop`.
+pub struct NvmlGpuSampler {
+    lib: HMODULE,
+    device: *mut c_void,
+    fn_shutdown: FnNvmlShutdown,
+    fn_get_temp: FnNvmlGetTemp,
+    fn_get_util: Option<FnNvmlGetUtil>,
+    fn_get_mem: Option<FnNvmlGetMem>,
+}
+
+impl NvmlGpuSampler {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let dll: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
+            let lib = LoadLibraryW(dll.as_ptr());
+            if lib.is_null() {
+                return None;
+            }
+
+            let init_ptr = GetProcAddress(lib, b"nvmlInit_v2\0".as_ptr())
+                .or_else(|| GetProcAddress(lib, b"nvmlInit\0".as_ptr()));
+            let shutdown_ptr = GetProcAddress(lib, b"nvmlShutdown\0".as_ptr());
+            let handle_ptr = GetProcAddress(lib, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr())
+                .or_else(|| GetProcAddress(lib, b"nvmlDeviceGetHandleByIndex\0".as_ptr()));
+            let temp_ptr = GetProcAddress(lib, b"nvmlDeviceGetTemperature\0".as_ptr());
+
+            let (Some(init_p), Some(shut_p), Some(hand_p), Some(temp_p)) =
+                (init_ptr, shutdown_ptr, handle_ptr, temp_ptr)
+            else {
+                FreeLibrary(lib);
+                return None;
+            };
+
+            let fn_init: unsafe extern "C" fn() -> i32 = transmute(init_p);
+            let fn_shutdown: FnNvmlShutdown = transmute(shut_p);
+            let fn_get_handle: unsafe extern "C" fn(u32, *mut *mut c_void) -> i32 =
+                transmute(hand_p);
+            let fn_get_temp: FnNvmlGetTemp = transmute(temp_p);
+
+            if fn_init() != 0 {
+                FreeLibrary(lib);
+                return None;
+            }
+
+            let mut device: *mut c_void = null_mut();
+            if fn_get_handle(0, &mut device) != 0 || device.is_null() {
+                fn_shutdown();
+                FreeLibrary(lib);
+                return None;
+            }
+
+            let fn_get_util: Option<FnNvmlGetUtil> =
+                GetProcAddress(lib, b"nvmlDeviceGetUtilizationRates\0".as_ptr())
+                    .map(|p| transmute(p));
+            let fn_get_mem: Option<FnNvmlGetMem> =
+                GetProcAddress(lib, b"nvmlDeviceGetMemoryInfo\0".as_ptr()).map(|p| transmute(p));
+
+            Some(Self {
+                lib,
+                device,
+                fn_shutdown,
+                fn_get_temp,
+                fn_get_util,
+                fn_get_mem,
+            })
+        }
+    }
+
+    pub fn sample(&self) -> Option<GpuStats> {
+        unsafe {
+            let mut temp_c: u32 = 0;
+            if (self.fn_get_temp)(self.device, 0, &mut temp_c) != 0 {
+                return None;
+            }
+
+            let mut util_percent = 0u8;
+            if let Some(f) = self.fn_get_util {
+                let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+                if f(self.device, &mut util) == 0 {
+                    util_percent = util.gpu.min(100) as u8;
+                }
+            }
+
+            let (mut vram_used_gb, mut vram_total_gb) = (0.0f32, 0.0f32);
+            if let Some(f) = self.fn_get_mem {
+                let mut mem = NvmlMemory {
+                    total: 0,
+                    free: 0,
+                    used: 0,
+                };
+                if f(self.device, &mut mem) == 0 && mem.total > 0 {
+                    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+                    vram_used_gb = (mem.used as f64 / GB) as f32;
+                    vram_total_gb = (mem.total as f64 / GB) as f32;
+                }
+            }
+
+            Some(GpuStats {
+                temp_c: Some(temp_c),
+                util_percent,
+                vram_used_gb,
+                vram_total_gb,
+            })
+        }
+    }
+}
+
+impl Drop for NvmlGpuSampler {
+    fn drop(&mut self) {
+        unsafe {
+            (self.fn_shutdown)();
+            FreeLibrary(self.lib);
+        }
+    }
+}
+
+#[repr(C)]
+struct AdlTemperature {
+    i_size: i32,
+    i_temperature: i32,
+}
+
+#[repr(C)]
+struct AdlPmActivity {
+    i_size: i32,
+    i_engine_clock: i32,
+    i_memory_clock: i32,
+    i_vddc: i32,
+    i_activity_percent: i32,
+    i_current_performance_level: i32,
+    i_current_bus_speed: i32,
+    i_current_bus_lanes: i32,
+    i_maximum_bus_lanes: i32,
+    i_reserved: i32,
+}
+
+type AdlMallocCb = unsafe extern "system" fn(i32) -> *mut c_void;
+type FnAdl2Destroy = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnAdl2OdNTemp = unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32) -> i32;
+type FnAdl2Od5Temp = unsafe extern "C" fn(*mut c_void, i32, i32, *mut AdlTemperature) -> i32;
+type FnAdl2Od5Activity = unsafe extern "C" fn(*mut c_void, i32, *mut AdlPmActivity) -> i32;
+
+unsafe extern "system" fn adl_malloc(size: i32) -> *mut c_void {
+    if size <= 0 {
+        return null_mut();
+    }
+    unsafe {
+        windows_sys::Win32::System::Memory::HeapAlloc(
+            windows_sys::Win32::System::Memory::GetProcessHeap(),
+            0,
+            size as usize,
+        )
+    }
+}
+
+struct AdlGpuSampler {
+    lib: HMODULE,
+    ctx: *mut c_void,
+    fn_destroy: FnAdl2Destroy,
+    fn_odn_temp: Option<FnAdl2OdNTemp>,
+    fn_od5_temp: Option<FnAdl2Od5Temp>,
+    fn_od5_act: Option<FnAdl2Od5Activity>,
+}
+
+impl AdlGpuSampler {
+    fn new() -> Option<Self> {
+        unsafe {
+            let dll: Vec<u16> = "atiadlxx.dll\0".encode_utf16().collect();
+            let lib = LoadLibraryW(dll.as_ptr());
+            if lib.is_null() {
+                return None;
+            }
+
+            let create_p = GetProcAddress(lib, b"ADL2_Main_Control_Create\0".as_ptr());
+            let destroy_p = GetProcAddress(lib, b"ADL2_Main_Control_Destroy\0".as_ptr());
+            let num_p = GetProcAddress(lib, b"ADL2_Adapter_NumberOfAdapters_Get\0".as_ptr());
+
+            let (Some(create_p), Some(destroy_p), Some(num_p)) = (create_p, destroy_p, num_p) else {
+                FreeLibrary(lib);
+                return None;
+            };
+
+            let fn_create: unsafe extern "C" fn(AdlMallocCb, i32, *mut *mut c_void) -> i32 =
+                transmute(create_p);
+            let fn_destroy: FnAdl2Destroy = transmute(destroy_p);
+            let fn_num: unsafe extern "C" fn(*mut c_void, *mut i32) -> i32 = transmute(num_p);
+
+            let mut ctx: *mut c_void = null_mut();
+            if fn_create(adl_malloc, 1, &mut ctx) != 0 || ctx.is_null() {
+                FreeLibrary(lib);
+                return None;
+            }
+
+            let mut count: i32 = 0;
+            if fn_num(ctx, &mut count) != 0 || count <= 0 {
+                fn_destroy(ctx);
+                FreeLibrary(lib);
+                return None;
+            }
+
+            let fn_odn_temp: Option<FnAdl2OdNTemp> =
+                GetProcAddress(lib, b"ADL2_OverdriveN_Temperature_Get\0".as_ptr())
+                    .map(|p| transmute(p));
+            let fn_od5_temp: Option<FnAdl2Od5Temp> =
+                GetProcAddress(lib, b"ADL2_Overdrive5_Temperature_Get\0".as_ptr())
+                    .map(|p| transmute(p));
+            let fn_od5_act: Option<FnAdl2Od5Activity> =
+                GetProcAddress(lib, b"ADL2_Overdrive5_CurrentActivity_Get\0".as_ptr())
+                    .map(|p| transmute(p));
+
+            if fn_odn_temp.is_none() && fn_od5_temp.is_none() {
+                fn_destroy(ctx);
+                FreeLibrary(lib);
+                return None;
+            }
+
+            Some(Self {
+                lib,
+                ctx,
+                fn_destroy,
+                fn_odn_temp,
+                fn_od5_temp,
+                fn_od5_act,
+            })
+        }
+    }
+
+    fn sample(&self) -> Option<GpuStats> {
+        unsafe {
+            let mut temp_c: Option<u32> = None;
+
+            if let Some(f) = self.fn_odn_temp {
+                let mut milli: i32 = 0;
+                if f(self.ctx, 0, 1, &mut milli) == 0 && milli > 0 {
+                    temp_c = Some((milli / 1000) as u32);
+                }
+            }
+            if temp_c.is_none() {
+                if let Some(f) = self.fn_od5_temp {
+                    let mut t = AdlTemperature {
+                        i_size: size_of::<AdlTemperature>() as i32,
+                        i_temperature: 0,
+                    };
+                    if f(self.ctx, 0, 0, &mut t) == 0 && t.i_temperature > 0 {
+                        temp_c = Some((t.i_temperature / 1000) as u32);
+                    }
+                }
+            }
+
+            let mut util_percent = 0u8;
+            if let Some(f) = self.fn_od5_act {
+                let mut act: AdlPmActivity = std::mem::zeroed();
+                act.i_size = size_of::<AdlPmActivity>() as i32;
+                if f(self.ctx, 0, &mut act) == 0 {
+                    util_percent = act.i_activity_percent.clamp(0, 100) as u8;
+                }
+            }
+
+            temp_c.map(|tc| GpuStats {
+                temp_c: Some(tc),
+                util_percent,
+                vram_used_gb: 0.0,
+                vram_total_gb: 0.0,
+            })
+        }
+    }
+}
+
+impl Drop for AdlGpuSampler {
+    fn drop(&mut self) {
+        unsafe {
+            (self.fn_destroy)(self.ctx);
+            FreeLibrary(self.lib);
+        }
+    }
+}
+
+struct PdhGpu3dSampler {
+    query: isize,
+    counter: isize,
+}
+
+impl PdhGpu3dSampler {
+    fn new() -> Option<Self> {
+        unsafe {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(null(), 0, &mut query) != 0 || query == 0 {
+                return None;
+            }
+            let path: Vec<u16> = "\\GPU Engine(*engtype_3D)\\Utilization Percentage\0"
+                .encode_utf16()
+                .collect();
+            let mut counter: isize = 0;
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || counter == 0 {
+                PdhCloseQuery(query);
+                return None;
+            }
+            PdhCollectQueryData(query);
+            Some(Self { query, counter })
+        }
+    }
+
+    fn sample(&self) -> Option<u8> {
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let mut val: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
+            if PdhGetFormattedCounterValue(self.counter, PDH_FMT_DOUBLE, null_mut(), &mut val) != 0 {
+                return None;
+            }
+            let v = val.Anonymous.doubleValue;
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            Some(v.round().clamp(0.0, 100.0) as u8)
+        }
+    }
+}
+
+impl Drop for PdhGpu3dSampler {
+    fn drop(&mut self) {
+        unsafe {
+            if self.query != 0 {
+                PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+enum GpuBackend {
+    Nvml(NvmlGpuSampler),
+    Adl(AdlGpuSampler, Option<PdhGpu3dSampler>),
+    Pdh(PdhGpu3dSampler),
+}
+
+/// Lector universal de GPU bajo demanda (solo activo mientras el Dashboard está abierto).
+/// Soporta NVIDIA (NVML), AMD (ADL) y cualquier GPU en Windows 10/11 (Intel/AMD/NVIDIA vía PDH 3D).
+pub struct GpuSampler(GpuBackend);
+
+impl GpuSampler {
+    pub fn new() -> Option<Self> {
+        if let Some(nv) = NvmlGpuSampler::new() {
+            return Some(Self(GpuBackend::Nvml(nv)));
+        }
+        if let Some(adl) = AdlGpuSampler::new() {
+            return Some(Self(GpuBackend::Adl(adl, PdhGpu3dSampler::new())));
+        }
+        PdhGpu3dSampler::new().map(|p| Self(GpuBackend::Pdh(p)))
+    }
+
+    pub fn sample(&self) -> Option<GpuStats> {
+        match &self.0 {
+            GpuBackend::Nvml(nv) => nv.sample(),
+            GpuBackend::Adl(adl, pdh) => {
+                let mut st = adl.sample().unwrap_or(GpuStats {
+                    temp_c: None,
+                    util_percent: 0,
+                    vram_used_gb: 0.0,
+                    vram_total_gb: 0.0,
+                });
+                if st.util_percent == 0 {
+                    if let Some(u) = pdh.as_ref().and_then(|p| p.sample()) {
+                        st.util_percent = u;
+                    }
+                }
+                Some(st)
+            }
+            GpuBackend::Pdh(pdh) => pdh.sample().map(|u| GpuStats {
+                temp_c: None,
+                util_percent: u,
+                vram_used_gb: 0.0,
+                vram_total_gb: 0.0,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DiskInfo {
+    pub letter: char,
+    pub free_gb: f32,
+    pub total_gb: f32,
+    pub used_percent: u8,
+}
+
+/// Lee el espacio libre/total de los discos locales fijos (sin permisos de admin).
+pub fn read_fixed_disks() -> Vec<DiskInfo> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return out;
+    }
+
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+        let dtype = unsafe { GetDriveTypeW(root.as_ptr()) };
+        if dtype != 3 {
+            // DRIVE_FIXED = 3
+            continue;
+        }
+
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 && total > 0 {
+            let total_gb = (total as f64 / GB) as f32;
+            let free_gb = (avail as f64 / GB) as f32;
+            let used = total.saturating_sub(avail);
+            let used_percent = ((used as f64 * 100.0) / total as f64).round().clamp(0.0, 100.0) as u8;
+            out.push(DiskInfo {
+                letter,
+                free_gb,
+                total_gb,
+                used_percent,
+            });
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
 }
