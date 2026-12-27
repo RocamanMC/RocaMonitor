@@ -5,7 +5,7 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW, RegSetValueExW,
 };
 
-use crate::icon::IconStyle;
+use crate::icon::{CombinedGpuMode, IconStyle};
 use crate::tray::{TrayMode, to_wide};
 
 const CFG_SUBKEY: &str = "Software\\RocaMonitor";
@@ -127,6 +127,7 @@ pub struct ThemePalette {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppConfig {
     pub mode: TrayMode,
+    pub combined_gpu: CombinedGpuMode,
     pub style: IconStyle,
     pub interval_ms: u32,
     pub show_net: bool,
@@ -139,6 +140,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             mode: TrayMode::TwoIcons,
+            combined_gpu: CombinedGpuMode::CpuRamOnly,
             style: IconStyle::Pixel,
             interval_ms: 1500,
             show_net: true,
@@ -167,6 +169,9 @@ impl AppConfig {
                     TrayMode::TwoIcons
                 };
             }
+            if let Some(v) = read_dword(hkey, "CombinedGpu") {
+                cfg.combined_gpu = CombinedGpuMode::from_u32(v);
+            }
             if let Some(v) = read_dword(hkey, "Style") {
                 cfg.style = if v == 1 {
                     IconStyle::Bar
@@ -186,7 +191,7 @@ impl AppConfig {
                 cfg.alerts_enabled = v != 0;
             }
             if let Some(v) = read_dword(hkey, "AlertThreshold") {
-                if matches!(v, 70 | 80 | 90) {
+                if (50..=99).contains(&v) {
                     cfg.alert_threshold = v as u8;
                 }
             }
@@ -219,6 +224,7 @@ impl AppConfig {
             };
 
             write_dword(hkey, "Mode", mode_val);
+            write_dword(hkey, "CombinedGpu", self.combined_gpu.to_u32());
             write_dword(hkey, "Style", style_val);
             write_dword(hkey, "IntervalMs", self.interval_ms);
             write_dword(hkey, "ShowNet", u32::from(self.show_net));

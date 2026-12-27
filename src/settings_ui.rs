@@ -10,14 +10,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW,
     SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
-    WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 const IDC_ARROW_ID: *const u16 = 32512 as *const u16;
 
 use crate::config::{AppConfig, AppTheme};
-use crate::icon::IconStyle;
+use crate::icon::{CombinedGpuMode, IconStyle};
 use crate::tray::{
     TrayMode, WM_CONFIG_CHANGED, WM_SETTINGS_CLOSED, WM_SHOW_DASHBOARD, install_to_local_appdata,
     is_autostart_enabled, open_task_manager, set_autostart, to_wide,
@@ -28,11 +28,14 @@ use crate::ui_draw::{apply_dwm_style, draw_logo, draw_round_rect, draw_text, mak
 enum Action {
     Theme(AppTheme),
     Mode(TrayMode),
+    CombinedGpu(CombinedGpuMode),
     Style(IconStyle),
     Interval(u32),
     ToggleNet,
     ToggleAlerts,
     Threshold(u8),
+    ThresholdDelta(i8),
+    ThresholdEditFocus,
     ToggleAuto,
     Install,
     OpenTaskmgr,
@@ -55,6 +58,8 @@ struct UiState {
     hits: Vec<HitItem>,
     hover_idx: Option<usize>,
     installed_ok: bool,
+    editing_threshold: bool,
+    threshold_buf: String,
 }
 
 pub struct SettingsWindow {
@@ -83,8 +88,8 @@ impl SettingsWindow {
             };
             RegisterClassW(&wc);
 
-            let win_w = 436;
-            let win_h = 588;
+            let win_w = 452;
+            let win_h = 758;
             let sx = GetSystemMetrics(SM_CXSCREEN);
             let sy = GetSystemMetrics(SM_CYSCREEN);
             let x = if sx > win_w { (sx - win_w) / 2 } else { CW_USEDEFAULT };
@@ -122,6 +127,8 @@ impl SettingsWindow {
                 hits: Vec::new(),
                 hover_idx: None,
                 installed_ok: false,
+                editing_threshold: false,
+                threshold_buf: String::new(),
             });
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut UiState) as isize);
@@ -188,8 +195,16 @@ unsafe extern "system" fn settings_wnd_proc(
             let state = unsafe { &mut *ptr };
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            if let Some(hit) = state.hits.iter().find(|h| pt_in_rect(&h.rect, x, y)) {
-                match hit.action {
+            if let Some(action) = state
+                .hits
+                .iter()
+                .find(|h| pt_in_rect(&h.rect, x, y))
+                .map(|h| h.action)
+            {
+                if !matches!(action, Action::ThresholdEditFocus) && state.editing_threshold {
+                    commit_threshold_edit(state);
+                }
+                match action {
                     Action::Theme(t) => {
                         state.cfg.theme = t;
                         apply_dwm_style(hwnd, t.is_dark());
@@ -198,6 +213,14 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     Action::Mode(m) => {
                         state.cfg.mode = m;
+                        state.cfg.save();
+                        unsafe { PostMessageW(state.parent_hwnd, WM_CONFIG_CHANGED, 0, 0) };
+                    }
+                    Action::CombinedGpu(cg) => {
+                        state.cfg.combined_gpu = cg;
+                        if cg.uses_gpu() {
+                            state.cfg.mode = TrayMode::OneCombined;
+                        }
                         state.cfg.save();
                         unsafe { PostMessageW(state.parent_hwnd, WM_CONFIG_CHANGED, 0, 0) };
                     }
@@ -222,9 +245,19 @@ unsafe extern "system" fn settings_wnd_proc(
                         unsafe { PostMessageW(state.parent_hwnd, WM_CONFIG_CHANGED, 0, 0) };
                     }
                     Action::Threshold(th) => {
-                        state.cfg.alert_threshold = th;
+                        state.cfg.alert_threshold = th.clamp(50, 99);
                         state.cfg.save();
                         unsafe { PostMessageW(state.parent_hwnd, WM_CONFIG_CHANGED, 0, 0) };
+                    }
+                    Action::ThresholdDelta(d) => {
+                        let next = (state.cfg.alert_threshold as i16 + d as i16).clamp(50, 99) as u8;
+                        state.cfg.alert_threshold = next;
+                        state.cfg.save();
+                        unsafe { PostMessageW(state.parent_hwnd, WM_CONFIG_CHANGED, 0, 0) };
+                    }
+                    Action::ThresholdEditFocus => {
+                        state.editing_threshold = true;
+                        state.threshold_buf.clear();
                     }
                     Action::ToggleAuto => {
                         set_autostart(!is_autostart_enabled());
@@ -244,8 +277,42 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 unsafe { InvalidateRect(hwnd, null(), 0) };
+            } else if state.editing_threshold {
+                commit_threshold_edit(state);
+                unsafe { InvalidateRect(hwnd, null(), 0) };
             }
             return 0;
+        }
+        WM_CHAR if !ptr.is_null() => {
+            let state = unsafe { &mut *ptr };
+            if state.editing_threshold {
+                let ch = wparam as u32;
+                if (0x30..=0x39).contains(&ch) {
+                    if state.threshold_buf.len() < 2 {
+                        state.threshold_buf.push((ch as u8) as char);
+                        unsafe { InvalidateRect(hwnd, null(), 0) };
+                    }
+                } else if ch == 8 {
+                    state.threshold_buf.pop();
+                    unsafe { InvalidateRect(hwnd, null(), 0) };
+                } else if ch == 13 {
+                    commit_threshold_edit(state);
+                    unsafe { InvalidateRect(hwnd, null(), 0) };
+                } else if ch == 27 {
+                    state.editing_threshold = false;
+                    state.threshold_buf.clear();
+                    unsafe { InvalidateRect(hwnd, null(), 0) };
+                }
+                return 0;
+            }
+        }
+        WM_KEYDOWN if !ptr.is_null() => {
+            let state = unsafe { &mut *ptr };
+            if state.editing_threshold && wparam == 0x2E {
+                state.threshold_buf.clear();
+                unsafe { InvalidateRect(hwnd, null(), 0) };
+                return 0;
+            }
         }
         WM_PAINT if !ptr.is_null() => {
             let state = unsafe { &mut *ptr };
@@ -313,8 +380,8 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
     let cw = w - pad * 2;
 
     // Helper para dibujar botón pill
-    let mut add_pill = |r: RECT, label: &str, active: bool, action: Action| {
-        let idx = state.hits.len();
+    let add_pill = |hits: &mut Vec<HitItem>, r: RECT, label: &str, active: bool, action: Action| {
+        let idx = hits.len();
         let hovered = state.hover_idx == Some(idx);
         let fill = if active {
             pal.accent
@@ -334,7 +401,7 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
             state.font_body,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
-        state.hits.push(HitItem { rect: r, action });
+        hits.push(HitItem { rect: r, action });
     };
 
     // 1. Tema
@@ -356,7 +423,7 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
     let tw = (cw - 18) / 4;
     for (i, t) in themes.iter().enumerate() {
         let x = pad + (i as i32) * (tw + 6);
-        add_pill(
+        add_pill(&mut state.hits, 
             RECT { left: x, top: y, right: x + tw, bottom: y + 32 },
             t.name(),
             state.cfg.theme == *t,
@@ -376,19 +443,129 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
     );
     y += 22;
     let mw = (cw - 8) / 2;
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT { left: pad, top: y, right: pad + mw, bottom: y + 32 },
         "2 iconos (CPU + RAM)",
         state.cfg.mode == TrayMode::TwoIcons,
         Action::Mode(TrayMode::TwoIcons),
     );
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT { left: pad + mw + 8, top: y, right: w - pad, bottom: y + 32 },
         "1 icono (Barras)",
         state.cfg.mode == TrayMode::OneCombined,
         Action::Mode(TrayMode::OneCombined),
     );
     y += 46;
+
+    // 2b. Modo de GPU en icono combinado (4 modos del HTML + Sin GPU) con previsualización real
+    draw_text(
+        mem_dc,
+        "ICONO COMBINADO (CPU · RAM · GPU)",
+        RECT { left: pad, top: y, right: w - pad, bottom: y + 18 },
+        pal.muted,
+        state.font_sec,
+        DT_LEFT | DT_SINGLELINE,
+    );
+    y += 22;
+
+    let preview_items: [(RECT, &str, Option<&str>, CombinedGpuMode); 5] = [
+        (
+            RECT { left: pad, top: y, right: pad + mw, bottom: y + 44 },
+            "Sin GPU",
+            Some("Solo CPU + RAM"),
+            CombinedGpuMode::CpuRamOnly,
+        ),
+        (
+            RECT { left: pad + mw + 8, top: y, right: w - pad, bottom: y + 44 },
+            "1. GPU >= 60%",
+            Some("Aparece abajo"),
+            CombinedGpuMode::GpuOnLoad,
+        ),
+        (
+            RECT { left: pad, top: y + 50, right: pad + (cw - 16) / 3, bottom: y + 94 },
+            "2. 2V + 1H",
+            None,
+            CombinedGpuMode::TwoVOneH,
+        ),
+        (
+            RECT {
+                left: pad + (cw - 16) / 3 + 8,
+                top: y + 50,
+                right: pad + ((cw - 16) / 3) * 2 + 8,
+                bottom: y + 94,
+            },
+            "3. 3 Vert.",
+            None,
+            CombinedGpuMode::ThreeVertical,
+        ),
+        (
+            RECT {
+                left: pad + ((cw - 16) / 3) * 2 + 16,
+                top: y + 50,
+                right: w - pad,
+                bottom: y + 94,
+            },
+            "4. 3 Horiz.",
+            None,
+            CombinedGpuMode::ThreeHorizontal,
+        ),
+    ];
+
+    for (r, title, sub, mode) in preview_items {
+        let active = state.cfg.combined_gpu == mode;
+        let idx = state.hits.len();
+        let hovered = state.hover_idx == Some(idx);
+        let fill = if active {
+            pal.accent
+        } else if hovered {
+            pal.card_hover
+        } else {
+            pal.card
+        };
+        let fg = if active { pal.accent_text } else { pal.text };
+        let fg_sub = if active { pal.accent_text } else { pal.muted };
+        let border = if active { None } else { Some(pal.border) };
+        draw_round_rect(mem_dc, r, 10, fill, border);
+
+        let px = r.left + 7;
+        let py = r.top + (r.bottom - r.top - 32) / 2;
+        draw_combined_preview(mem_dc, px, py, mode, pal.border);
+
+        let tx = px + 38;
+        if let Some(sub_txt) = sub {
+            draw_text(
+                mem_dc,
+                title,
+                RECT { left: tx, top: r.top + 6, right: r.right - 6, bottom: r.top + 23 },
+                fg,
+                state.font_body,
+                DT_LEFT | DT_SINGLELINE,
+            );
+            draw_text(
+                mem_dc,
+                sub_txt,
+                RECT { left: tx, top: r.top + 23, right: r.right - 6, bottom: r.bottom - 4 },
+                fg_sub,
+                state.font_sub,
+                DT_LEFT | DT_SINGLELINE,
+            );
+        } else {
+            draw_text(
+                mem_dc,
+                title,
+                RECT { left: tx, top: r.top, right: r.right - 4, bottom: r.bottom },
+                fg,
+                state.font_body,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        state.hits.push(HitItem {
+            rect: r,
+            action: Action::CombinedGpu(mode),
+        });
+    }
+    y += 108;
 
     // 3. Estilo de dígitos
     draw_text(
@@ -400,13 +577,13 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
         DT_LEFT | DT_SINGLELINE,
     );
     y += 22;
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT { left: pad, top: y, right: pad + mw, bottom: y + 32 },
         "Pixel / Minecraft",
         state.cfg.style == IconStyle::Pixel,
         Action::Style(IconStyle::Pixel),
     );
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT { left: pad + mw + 8, top: y, right: w - pad, bottom: y + 32 },
         "Blanco + Barra",
         state.cfg.style == IconStyle::Bar,
@@ -430,7 +607,7 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
         .enumerate()
     {
         let x = pad + (i as i32) * (iw + 8);
-        add_pill(
+        add_pill(&mut state.hits, 
             RECT { left: x, top: y, right: x + iw, bottom: y + 30 },
             lbl,
             state.cfg.interval_ms == *ms,
@@ -466,7 +643,7 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
         } else {
             format!("○  {}", lbl)
         };
-        add_pill(
+        add_pill(&mut state.hits, 
             RECT { left: x, top: ty, right: x + w_btn, bottom: ty + 32 },
             &text,
             *on,
@@ -475,28 +652,73 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
     }
     y += 84;
 
-    // 6. Umbral de alerta
+    // 6. Umbral de alerta / rojo (presets + edición manual)
     draw_text(
         mem_dc,
-        "UMBRAL DE ALERTA",
+        "UMBRAL ROJO / ALERTA (50% - 99%)",
         RECT { left: pad, top: y, right: w - pad, bottom: y + 18 },
         pal.muted,
         state.font_sec,
         DT_LEFT | DT_SINGLELINE,
     );
     y += 22;
+    let pw = 56;
     for (i, (th, lbl)) in [(70u8, "70%"), (80u8, "80%"), (90u8, "90%")]
         .iter()
         .enumerate()
     {
-        let x = pad + (i as i32) * (iw + 8);
-        add_pill(
-            RECT { left: x, top: y, right: x + iw, bottom: y + 30 },
+        let x = pad + (i as i32) * (pw + 6);
+        add_pill(&mut state.hits, 
+            RECT { left: x, top: y, right: x + pw, bottom: y + 32 },
             lbl,
-            state.cfg.alert_threshold == *th,
+            !state.editing_threshold && state.cfg.alert_threshold == *th,
             Action::Threshold(*th),
         );
     }
+
+    let custom_x = pad + 3 * (pw + 6) + 10;
+    let btn_step = 34;
+    let edit_w = w - pad - custom_x - btn_step * 2 - 12;
+    add_pill(&mut state.hits, 
+        RECT { left: custom_x, top: y, right: custom_x + btn_step, bottom: y + 32 },
+        "−",
+        false,
+        Action::ThresholdDelta(-1),
+    );
+
+    let edit_rect = RECT {
+        left: custom_x + btn_step + 6,
+        top: y,
+        right: custom_x + btn_step + 6 + edit_w,
+        bottom: y + 32,
+    };
+    let edit_text = if state.editing_threshold {
+        if state.threshold_buf.is_empty() {
+            "__%".to_string()
+        } else {
+            format!("{}%", state.threshold_buf)
+        }
+    } else {
+        format!("{}%", state.cfg.alert_threshold)
+    };
+    add_pill(&mut state.hits, 
+        edit_rect,
+        &edit_text,
+        state.editing_threshold,
+        Action::ThresholdEditFocus,
+    );
+
+    add_pill(&mut state.hits, 
+        RECT {
+            left: custom_x + btn_step + 6 + edit_w + 6,
+            top: y,
+            right: w - pad,
+            bottom: y + 32,
+        },
+        "+",
+        false,
+        Action::ThresholdDelta(1),
+    );
 
     // Footer buttons
     let fy = h - 48;
@@ -504,19 +726,19 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
     let bw2 = 96;
     let bw3 = 72;
     let bw4 = w - pad * 2 - bw1 - bw2 - bw3 - 18;
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT { left: pad, top: fy, right: pad + bw1, bottom: fy + 32 },
         "Admin. tareas",
         false,
         Action::OpenTaskmgr,
     );
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT { left: pad + bw1 + 6, top: fy, right: pad + bw1 + 6 + bw2, bottom: fy + 32 },
         "Panel rápido",
         false,
         Action::OpenDash,
     );
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT {
             left: pad + bw1 + bw2 + 12,
             top: fy,
@@ -527,7 +749,7 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
         state.installed_ok,
         Action::Install,
     );
-    add_pill(
+    add_pill(&mut state.hits, 
         RECT { left: w - pad - bw4, top: fy, right: w - pad, bottom: fy + 32 },
         "Cerrar",
         false,
@@ -540,5 +762,95 @@ unsafe fn paint_settings(hwnd: HWND, state: &mut UiState) {
         DeleteObject(mem_bmp);
         DeleteDC(mem_dc);
         EndPaint(hwnd, &ps);
+    }
+}
+
+fn commit_threshold_edit(state: &mut UiState) {
+    state.editing_threshold = false;
+    if let Ok(val) = state.threshold_buf.parse::<u8>() {
+        state.cfg.alert_threshold = val.clamp(50, 99);
+        state.cfg.save();
+        unsafe { PostMessageW(state.parent_hwnd, WM_CONFIG_CHANGED, 0, 0) };
+    }
+    state.threshold_buf.clear();
+}
+
+fn draw_combined_preview(
+    hdc: *mut std::ffi::c_void,
+    px: i32,
+    py: i32,
+    mode: CombinedGpuMode,
+    border_col: u32,
+) {
+    // Caja oscura 32x32 (escala 2x de matriz 16x16)
+    let box_rect = RECT {
+        left: px,
+        top: py,
+        right: px + 32,
+        bottom: py + 32,
+    };
+    draw_round_rect(hdc, box_rect, 6, 0x00_1B_18_18, Some(border_col));
+
+    let fill_g = |x: i32, y: i32, w: i32, h: i32, col: u32| {
+        let br = unsafe { CreateSolidBrush(col) };
+        let r = RECT {
+            left: px + x * 2,
+            top: py + y * 2,
+            right: px + (x + w) * 2,
+            bottom: py + (y + h) * 2,
+        };
+        unsafe {
+            FillRect(hdc, &r, br);
+            DeleteObject(br);
+        }
+    };
+
+    let track = 0x00_36_3A_3F;  // #3F3A36
+    let green = 0x00_5E_C5_22;  // #22C55E (CPU simulado 42%)
+    let amber = 0x00_0B_9E_F5;  // #F59E0B (RAM simulada 72%)
+    let red = 0x00_44_44_EF;    // #EF4444 (alerta)
+    let cyan = 0x00_F8_BD_38;   // #38BDF8 (GPU cian)
+    let pink = 0x00_B6_72_F4;   // #F472B6 (VRAM rosa/magenta)
+    let purple = 0x00_F7_55_A8; // #A855F7 (GPU + VRAM morado)
+
+    let vbar = |x: i32, y: i32, w: i32, h: i32, pct: i32, col: u32| {
+        fill_g(x, y, w, h, track);
+        let fh = ((pct * h) / 100).max(1);
+        fill_g(x, y + h - fh, w, fh, col);
+    };
+    let hbar = |x: i32, y: i32, w: i32, h: i32, pct: i32, col: u32| {
+        fill_g(x, y, w, h, track);
+        let fw = ((pct * w) / 100).max(1);
+        fill_g(x, y, fw, h, col);
+    };
+
+    match mode {
+        CombinedGpuMode::CpuRamOnly => {
+            vbar(2, 1, 5, 14, 42, green);
+            vbar(9, 1, 5, 14, 72, amber);
+        }
+        CombinedGpuMode::GpuOnLoad => {
+            vbar(2, 1, 5, 10, 42, green);
+            vbar(9, 1, 5, 10, 72, amber);
+            hbar(2, 12, 12, 3, 88, red);
+        }
+        CombinedGpuMode::TwoVOneH => {
+            vbar(2, 1, 5, 10, 42, green);
+            vbar(9, 1, 5, 10, 72, amber);
+            hbar(2, 12, 12, 3, 72, cyan);
+            hbar(2, 12, 12, 3, 42, purple);
+        }
+        CombinedGpuMode::ThreeVertical => {
+            vbar(1, 1, 4, 14, 42, green);
+            vbar(6, 1, 4, 14, 72, amber);
+            vbar(11, 1, 4, 14, 78, cyan);
+            vbar(11, 1, 4, 14, 45, purple);
+        }
+        CombinedGpuMode::ThreeHorizontal => {
+            hbar(1, 2, 14, 3, 42, green);
+            hbar(1, 7, 14, 3, 72, amber);
+            hbar(1, 12, 14, 3, 75, pink);
+            hbar(1, 12, 14, 3, 45, purple);
+        }
     }
 }

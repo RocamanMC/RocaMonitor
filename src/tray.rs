@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::icon::{IconStyle, MetricKind, create_combined_icon, create_single_metric_icon};
-use crate::metrics::{SystemMetrics, TopConsumers};
+use crate::metrics::{GpuStats, SystemMetrics, TopConsumers};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -134,7 +134,13 @@ impl TrayManager {
         }
     }
 
-    pub fn update(&mut self, m: SystemMetrics, cfg: &AppConfig, top: Option<&TopConsumers>) {
+    pub fn update(
+        &mut self,
+        m: SystemMetrics,
+        cfg: &AppConfig,
+        top: Option<&TopConsumers>,
+        gpu: Option<GpuStats>,
+    ) {
         let net_line = if cfg.show_net {
             format!(
                 "\nRed: ↓ {} ↑ {}",
@@ -184,24 +190,72 @@ impl TrayManager {
                     net_line
                 );
 
-                let h_cpu = create_single_metric_icon(m.cpu_percent, cfg.style, MetricKind::Cpu);
-                let h_ram = create_single_metric_icon(m.ram_percent, cfg.style, MetricKind::Ram);
+                let h_cpu = create_single_metric_icon(
+                    m.cpu_percent,
+                    cfg.style,
+                    MetricKind::Cpu,
+                    cfg.alert_threshold,
+                );
+                let h_ram = create_single_metric_icon(
+                    m.ram_percent,
+                    cfg.style,
+                    MetricKind::Ram,
+                    cfg.alert_threshold,
+                );
                 self.primary.set(self.hwnd, h_cpu, &tip_cpu);
                 self.secondary.set(self.hwnd, h_ram, &tip_ram);
             }
             TrayMode::OneCombined => {
                 self.secondary.remove(self.hwnd);
+                let gpu_line = if cfg.combined_gpu.uses_gpu() {
+                    if let Some(g) = gpu {
+                        let temp_s = g.temp_c.map(|t| format!(" ({}°C)", t)).unwrap_or_default();
+                        let vram_s = if g.vram_total_gb > 0.0 {
+                            format!(" · VRAM: {:.1}/{:.1}G", g.vram_used_gb, g.vram_total_gb)
+                        } else {
+                            String::new()
+                        };
+                        format!("\nGPU: {}%{}{}", g.util_percent, temp_s, vram_s)
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
                 let tip = format!(
-                    "CPU: {}%{}\nRAM: {}% ({:.1}/{:.1}G){}{}",
+                    "CPU: {}%{}\nRAM: {}% ({:.1}/{:.1}G){}{}{}",
                     m.cpu_percent,
                     top_cpu_str,
                     m.ram_percent,
                     m.ram_used_gb,
                     m.ram_total_gb,
                     top_ram_str,
+                    gpu_line,
                     net_line
                 );
-                let h_comb = create_combined_icon(m.cpu_percent, m.ram_percent);
+                let gpu_pair = if cfg.combined_gpu.uses_gpu() {
+                    gpu.map(|g| {
+                        let vram_pct = if g.vram_total_gb > 0.0 {
+                            Some(
+                                ((g.vram_used_gb / g.vram_total_gb) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 100.0) as u8,
+                            )
+                        } else {
+                            None
+                        };
+                        (g.util_percent, vram_pct)
+                    })
+                } else {
+                    None
+                };
+                let h_comb = create_combined_icon(
+                    m.cpu_percent,
+                    m.ram_percent,
+                    gpu_pair,
+                    cfg.combined_gpu,
+                    cfg.alert_threshold,
+                );
                 self.primary.set(self.hwnd, h_comb, &tip);
             }
         }
@@ -234,10 +288,11 @@ impl TrayManager {
         m: SystemMetrics,
         cfg: &AppConfig,
         top: Option<&TopConsumers>,
+        gpu: Option<GpuStats>,
     ) {
         self.primary.added = false;
         self.secondary.added = false;
-        self.update(m, cfg, top);
+        self.update(m, cfg, top, gpu);
     }
 
     pub fn show_context_menu(&self, cfg: &AppConfig) {

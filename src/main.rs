@@ -33,7 +33,8 @@ use config::AppConfig;
 use dashboard_ui::DashboardWindow;
 use icon::IconStyle;
 use metrics::{
-    AlertTracker, MetricsHistory, MetricsSampler, ProcessSampler, SystemMetrics, TopConsumers,
+    AlertTracker, GpuSampler, GpuStats, MetricsHistory, MetricsSampler, ProcessSampler,
+    SystemMetrics, TopConsumers,
 };
 use settings_ui::SettingsWindow;
 use tray::{
@@ -50,6 +51,7 @@ struct AppState {
     cfg: AppConfig,
     sampler: MetricsSampler,
     proc_sampler: ProcessSampler,
+    tray_gpu_sampler: Option<GpuSampler>,
     history: MetricsHistory,
     alerts: AlertTracker,
     tray: TrayManager,
@@ -57,7 +59,17 @@ struct AppState {
     dashboard: Option<DashboardWindow>,
     last_metrics: SystemMetrics,
     last_top: TopConsumers,
+    last_gpu: Option<GpuStats>,
     wm_taskbar_created: u32,
+}
+
+fn sync_tray_gpu_sampler(cfg: &AppConfig, slot: &mut Option<GpuSampler>) {
+    let need = cfg.mode == TrayMode::OneCombined && cfg.combined_gpu.uses_gpu();
+    if need && slot.is_none() {
+        *slot = GpuSampler::new();
+    } else if !need && slot.is_some() {
+        *slot = None;
+    }
 }
 
 fn main() {
@@ -138,13 +150,18 @@ fn main() {
         let mut history = MetricsHistory::new();
         history.push(initial);
 
+        let mut tray_gpu_sampler = None;
+        sync_tray_gpu_sampler(&cfg, &mut tray_gpu_sampler);
+        let initial_gpu = tray_gpu_sampler.as_ref().and_then(|s| s.sample());
+
         let mut tray = TrayManager::new(hwnd);
-        tray.update(initial, &cfg, Some(&initial_top));
+        tray.update(initial, &cfg, Some(&initial_top), initial_gpu);
 
         let mut state = Box::new(AppState {
             cfg,
             sampler,
             proc_sampler,
+            tray_gpu_sampler,
             history,
             alerts: AlertTracker::new(),
             tray,
@@ -152,6 +169,7 @@ fn main() {
             dashboard: None,
             last_metrics: initial,
             last_top: initial_top,
+            last_gpu: initial_gpu,
             wm_taskbar_created,
         });
 
@@ -190,6 +208,7 @@ unsafe extern "system" fn wnd_proc(
                 state.last_metrics,
                 &state.cfg,
                 Some(&state.last_top),
+                state.last_gpu,
             );
             return 0;
         }
@@ -210,9 +229,12 @@ unsafe extern "system" fn wnd_proc(
                         top_ram: None,
                     };
                 }
+                state.last_gpu = state.tray_gpu_sampler.as_ref().and_then(|s| s.sample());
                 state.last_metrics = m;
                 state.history.push(m);
-                state.tray.update(m, &state.cfg, Some(&state.last_top));
+                state
+                    .tray
+                    .update(m, &state.cfg, Some(&state.last_top), state.last_gpu);
 
                 if let Some(ref mut d) = state.dashboard {
                     d.update_data(&state.cfg, m, &state.history, false);
@@ -256,6 +278,7 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_CONFIG_CHANGED => {
                 state.cfg = AppConfig::load();
+                sync_tray_gpu_sampler(&state.cfg, &mut state.tray_gpu_sampler);
                 unsafe {
                     KillTimer(hwnd, TIMER_ID);
                     SetTimer(hwnd, TIMER_ID, state.cfg.interval_ms, None);
@@ -266,8 +289,11 @@ unsafe extern "system" fn wnd_proc(
                     .map(|d| d.is_visible())
                     .unwrap_or(false);
                 let m = state.sampler.sample(state.cfg.show_net || dash_open);
+                state.last_gpu = state.tray_gpu_sampler.as_ref().and_then(|s| s.sample());
                 state.last_metrics = m;
-                state.tray.update(m, &state.cfg, Some(&state.last_top));
+                state
+                    .tray
+                    .update(m, &state.cfg, Some(&state.last_top), state.last_gpu);
                 if let Some(ref mut d) = state.dashboard {
                     d.update_data(&state.cfg, m, &state.history, false);
                 }
@@ -318,7 +344,14 @@ unsafe extern "system" fn wnd_proc(
                             TrayMode::OneCombined => TrayMode::TwoIcons,
                         };
                         state.cfg.save();
-                        state.tray.update(state.last_metrics, &state.cfg, Some(&state.last_top));
+                        sync_tray_gpu_sampler(&state.cfg, &mut state.tray_gpu_sampler);
+                        state.last_gpu = state.tray_gpu_sampler.as_ref().and_then(|s| s.sample());
+                        state.tray.update(
+                            state.last_metrics,
+                            &state.cfg,
+                            Some(&state.last_top),
+                            state.last_gpu,
+                        );
                         if let Some(ref mut s) = state.settings {
                             s.sync_from_config(&state.cfg);
                         }
@@ -329,7 +362,12 @@ unsafe extern "system" fn wnd_proc(
                             IconStyle::Bar => IconStyle::Pixel,
                         };
                         state.cfg.save();
-                        state.tray.update(state.last_metrics, &state.cfg, Some(&state.last_top));
+                        state.tray.update(
+                            state.last_metrics,
+                            &state.cfg,
+                            Some(&state.last_top),
+                            state.last_gpu,
+                        );
                         if let Some(ref mut s) = state.settings {
                             s.sync_from_config(&state.cfg);
                         }

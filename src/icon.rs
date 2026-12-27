@@ -13,6 +13,41 @@ pub enum IconStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombinedGpuMode {
+    CpuRamOnly,
+    GpuOnLoad,
+    TwoVOneH,
+    ThreeVertical,
+    ThreeHorizontal,
+}
+
+impl CombinedGpuMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::GpuOnLoad,
+            2 => Self::TwoVOneH,
+            3 => Self::ThreeVertical,
+            4 => Self::ThreeHorizontal,
+            _ => Self::CpuRamOnly,
+        }
+    }
+
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::CpuRamOnly => 0,
+            Self::GpuOnLoad => 1,
+            Self::TwoVOneH => 2,
+            Self::ThreeVertical => 3,
+            Self::ThreeHorizontal => 4,
+        }
+    }
+
+    pub fn uses_gpu(self) -> bool {
+        !matches!(self, Self::CpuRamOnly)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricKind {
     Cpu,
     Ram,
@@ -63,13 +98,28 @@ const FONT_6X10: [[u8; 10]; 10] = [
 ];
 
 #[inline]
-fn color_for(val: u8) -> u32 {
-    if val >= 85 {
+fn color_for(val: u8, red_th: u8) -> u32 {
+    let red = red_th.clamp(50, 99);
+    let amber = red.saturating_sub(20).max(40);
+    if val >= red {
         0xFF_EF_44_44 // Rojo
-    } else if val >= 60 {
+    } else if val >= amber {
         0xFF_F5_9E_0B // Ámbar
     } else {
         0xFF_22_C5_5E // Verde
+    }
+}
+
+#[inline]
+fn color_for_gpu(val: u8, red_th: u8) -> u32 {
+    let red = red_th.clamp(50, 99);
+    let amber = red.saturating_sub(20).max(40);
+    if val >= red {
+        0xFF_EF_44_44 // Rojo
+    } else if val >= amber {
+        0xFF_F5_9E_0B // Ámbar
+    } else {
+        0xFF_38_BD_F8 // Cian para distinguir GPU
     }
 }
 
@@ -96,6 +146,135 @@ impl Canvas16 {
             for dx in 0..w {
                 self.set(x + dx, y + dy, argb);
             }
+        }
+    }
+
+    fn draw_vbar(&mut self, x: usize, y: usize, w: usize, h: usize, pct: u8, col: u32) {
+        self.fill_rect(x, y, w, h, 0x38_FF_FF_FF);
+        let fill = if pct == 0 {
+            0
+        } else {
+            ((pct.min(100) as usize * h) / 100).max(1)
+        };
+        if fill > 0 {
+            self.fill_rect(x, y + h - fill, w, fill, col);
+        }
+    }
+
+    fn draw_hbar(&mut self, x: usize, y: usize, w: usize, h: usize, pct: u8, col: u32) {
+        self.fill_rect(x, y, w, h, 0x38_FF_FF_FF);
+        let fill = if pct == 0 {
+            0
+        } else {
+            ((pct.min(100) as usize * w) / 100).max(1)
+        };
+        if fill > 0 {
+            self.fill_rect(x, y, fill, h, col);
+        }
+    }
+
+    /// Barra vertical superpuesta: Cian (GPU), Rosa/Magenta (VRAM) y Morado donde coinciden.
+    /// Si alguna supera el umbral, cambia a Ámbar/Rojo de alerta real.
+    fn draw_vbar_dual(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        gpu: u8,
+        vram: u8,
+        red_th: u8,
+    ) {
+        self.fill_rect(x, y, w, h, 0x38_FF_FF_FF);
+        let g_h = if gpu == 0 { 0 } else { ((gpu.min(100) as usize * h) / 100).max(1) };
+        let v_h = if vram == 0 { 0 } else { ((vram.min(100) as usize * h) / 100).max(1) };
+        let both = g_h.min(v_h);
+
+        let red = red_th.clamp(50, 99);
+        let amber = red.saturating_sub(20).max(40);
+
+        let col_gpu = if gpu >= red {
+            0xFF_EF_44_44
+        } else if gpu >= amber {
+            0xFF_F5_9E_0B
+        } else {
+            0xFF_38_BD_F8 // Cian (GPU)
+        };
+        let col_vram = if vram >= red {
+            0xFF_EF_44_44
+        } else if vram >= amber {
+            0xFF_F5_9E_0B
+        } else {
+            0xFF_F4_72_B6 // Rosa/Magenta (VRAM)
+        };
+        let col_both = if gpu >= red && vram >= red {
+            0xFF_EF_44_44
+        } else if gpu >= amber && vram >= amber {
+            0xFF_F5_9E_0B
+        } else {
+            0xFF_A8_55_F7 // Morado (GPU + VRAM)
+        };
+
+        if g_h > both {
+            self.fill_rect(x, y + h - g_h, w, g_h - both, col_gpu);
+        }
+        if v_h > both {
+            self.fill_rect(x, y + h - v_h, w, v_h - both, col_vram);
+        }
+        if both > 0 {
+            self.fill_rect(x, y + h - both, w, both, col_both);
+        }
+    }
+
+    /// Barra horizontal superpuesta: Cian (GPU), Rosa/Magenta (VRAM) y Morado donde coinciden.
+    fn draw_hbar_dual(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        gpu: u8,
+        vram: u8,
+        red_th: u8,
+    ) {
+        self.fill_rect(x, y, w, h, 0x38_FF_FF_FF);
+        let g_w = if gpu == 0 { 0 } else { ((gpu.min(100) as usize * w) / 100).max(1) };
+        let v_w = if vram == 0 { 0 } else { ((vram.min(100) as usize * w) / 100).max(1) };
+        let both = g_w.min(v_w);
+
+        let red = red_th.clamp(50, 99);
+        let amber = red.saturating_sub(20).max(40);
+
+        let col_gpu = if gpu >= red {
+            0xFF_EF_44_44
+        } else if gpu >= amber {
+            0xFF_F5_9E_0B
+        } else {
+            0xFF_38_BD_F8 // Cian (GPU)
+        };
+        let col_vram = if vram >= red {
+            0xFF_EF_44_44
+        } else if vram >= amber {
+            0xFF_F5_9E_0B
+        } else {
+            0xFF_F4_72_B6 // Rosa/Magenta (VRAM)
+        };
+        let col_both = if gpu >= red && vram >= red {
+            0xFF_EF_44_44
+        } else if gpu >= amber && vram >= amber {
+            0xFF_F5_9E_0B
+        } else {
+            0xFF_A8_55_F7 // Morado (GPU + VRAM)
+        };
+
+        if g_w > both {
+            self.fill_rect(x + both, y, g_w - both, h, col_gpu);
+        }
+        if v_w > both {
+            self.fill_rect(x + both, y, v_w - both, h, col_vram);
+        }
+        if both > 0 {
+            self.fill_rect(x, y, both, h, col_both);
         }
     }
 
@@ -155,12 +334,17 @@ impl Canvas16 {
     }
 }
 
-pub fn create_single_metric_icon(val: u8, style: IconStyle, kind: MetricKind) -> HICON {
+pub fn create_single_metric_icon(
+    val: u8,
+    style: IconStyle,
+    kind: MetricKind,
+    red_th: u8,
+) -> HICON {
     let mut c = Canvas16::new();
     let clamped = val.min(99);
     let d0 = (clamped / 10) as usize;
     let d1 = (clamped % 10) as usize;
-    let col = color_for(val);
+    let col = color_for(val, red_th);
     let bar_w = ((val as usize * 14) / 100).max(1).min(14);
 
     // Pequeño indicador superior para distinguir CPU (cian) y RAM (violeta)
@@ -192,25 +376,66 @@ pub fn create_single_metric_icon(val: u8, style: IconStyle, kind: MetricKind) ->
     c.into_hicon()
 }
 
-pub fn create_combined_icon(cpu: u8, ram: u8) -> HICON {
+pub fn create_combined_icon(
+    cpu: u8,
+    ram: u8,
+    gpu: Option<(u8, Option<u8>)>,
+    layout: CombinedGpuMode,
+    red_th: u8,
+) -> HICON {
     let mut c = Canvas16::new();
-    let c_col = color_for(cpu);
-    let r_col = color_for(ram);
+    let c_col = color_for(cpu, red_th);
+    let r_col = color_for(ram, red_th);
+    let (g, vram_opt) = gpu.unwrap_or((0, None));
 
-    // Dos barras verticales limpias (izq: CPU, der: RAM) de 5x14 px
-    let track = 0x38_FF_FF_FF;
-    let bar_h: usize = 14;
-
-    // Fondo de ambas barras
-    c.fill_rect(2, 1, 5, bar_h, track);
-    c.fill_rect(9, 1, 5, bar_h, track);
-
-    // Relleno desde abajo hacia arriba
-    let cpu_fill = ((cpu.min(100) as usize * bar_h) / 100).max(1);
-    let ram_fill = ((ram.min(100) as usize * bar_h) / 100).max(1);
-
-    c.fill_rect(2, 1 + bar_h - cpu_fill, 5, cpu_fill, c_col);
-    c.fill_rect(9, 1 + bar_h - ram_fill, 5, ram_fill, r_col);
+    match layout {
+        CombinedGpuMode::CpuRamOnly => {
+            c.draw_vbar(2, 1, 5, 14, cpu, c_col);
+            c.draw_vbar(9, 1, 5, 14, ram, r_col);
+        }
+        CombinedGpuMode::GpuOnLoad => {
+            let v_high = vram_opt.map(|v| v >= 60).unwrap_or(false);
+            if g >= 60 || v_high {
+                c.draw_vbar(2, 1, 5, 10, cpu, c_col);
+                c.draw_vbar(9, 1, 5, 10, ram, r_col);
+                if let Some(v) = vram_opt {
+                    c.draw_hbar_dual(2, 12, 12, 3, g, v, red_th);
+                } else {
+                    c.draw_hbar(2, 12, 12, 3, g, color_for(g, red_th));
+                }
+            } else {
+                c.draw_vbar(2, 1, 5, 14, cpu, c_col);
+                c.draw_vbar(9, 1, 5, 14, ram, r_col);
+            }
+        }
+        CombinedGpuMode::TwoVOneH => {
+            c.draw_vbar(2, 1, 5, 10, cpu, c_col);
+            c.draw_vbar(9, 1, 5, 10, ram, r_col);
+            if let Some(v) = vram_opt {
+                c.draw_hbar_dual(2, 12, 12, 3, g, v, red_th);
+            } else {
+                c.draw_hbar(2, 12, 12, 3, g, color_for_gpu(g, red_th));
+            }
+        }
+        CombinedGpuMode::ThreeVertical => {
+            c.draw_vbar(1, 1, 4, 14, cpu, c_col);
+            c.draw_vbar(6, 1, 4, 14, ram, r_col);
+            if let Some(v) = vram_opt {
+                c.draw_vbar_dual(11, 1, 4, 14, g, v, red_th);
+            } else {
+                c.draw_vbar(11, 1, 4, 14, g, color_for_gpu(g, red_th));
+            }
+        }
+        CombinedGpuMode::ThreeHorizontal => {
+            c.draw_hbar(1, 2, 14, 3, cpu, c_col);
+            c.draw_hbar(1, 7, 14, 3, ram, r_col);
+            if let Some(v) = vram_opt {
+                c.draw_hbar_dual(1, 12, 14, 3, g, v, red_th);
+            } else {
+                c.draw_hbar(1, 12, 14, 3, g, color_for_gpu(g, red_th));
+            }
+        }
+    }
 
     c.into_hicon()
 }
