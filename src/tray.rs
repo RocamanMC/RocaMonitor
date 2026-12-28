@@ -518,7 +518,7 @@ pub fn install_to_local_appdata() -> Option<std::path::PathBuf> {
     let exe_src = std::env::current_exe().ok()?;
     let dest_dir = std::path::PathBuf::from(local_app).join("RocaMonitor");
     std::fs::create_dir_all(&dest_dir).ok()?;
-    let dest_exe = dest_dir.join("roca-monitor.exe");
+    let dest_exe = dest_dir.join("RocaMonitor.exe");
     if exe_src != dest_exe {
         std::fs::copy(&exe_src, &dest_exe).ok()?;
     }

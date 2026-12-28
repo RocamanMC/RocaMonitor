@@ -12,8 +12,8 @@
   </p>
   <br />
   <p>
-    <a href="https://github.com/RocamanMC/RocaMonitor/releases/latest/download/roca-monitor.exe">
-      <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20DESCARGAR%20ROCA--MONITOR.EXE-Windows%20Portable-22C55E?style=for-the-badge&logo=windows" alt="Descargar roca-monitor.exe" height="44" />
+    <a href="https://github.com/RocamanMC/RocaMonitor/releases/latest/download/RocaMonitor.exe">
+      <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20DESCARGAR%20ROCAMONITOR.EXE-Windows%20Portable-22C55E?style=for-the-badge&logo=windows" alt="Descargar RocaMonitor.exe" height="44" />
     </a>
   </p>
   <p>
@@ -37,7 +37,7 @@
 - **📊 Panel rápido flotante (Dashboard)**: gráficas *Sparkline* en vivo de CPU y RAM, velocidad de red (`↓ / ↑`), **Top 3 procesos por RAM** y accesos directos a `taskmgr.exe`, `resmon.exe` y copiar resumen.
 - **🖌️ Ventana de Configuración moderna con 4 temas**: *Oscuro Slate*, *Noche Púrpura*, *Esmeralda* y *Claro*, con persistencia automática en el Registro (`HKCU\Software\RocaMonitor`).
 - **🔔 Alertas configurables**: notificación opcional cuando CPU o RAM superan de forma sostenida el umbral elegido (`70%`, `80%` o `90%`).
-- **📦 100% Portable + Instalación en 1 clic**: un único `.exe` sin dependencias externas. Incluye botón **Instalar** para copiarlo a `%LocalAppData%\RocaMonitor\roca-monitor.exe` y opción de **Iniciar con Windows**.
+- **📦 100% Portable + Instalación en 1 clic**: un único `.exe` sin dependencias externas. Incluye botón **Instalar** para copiarlo a `%LocalAppData%\RocaMonitor\RocaMonitor.exe` y opción de **Iniciar con Windows**.
 
 ---
 
@@ -66,7 +66,7 @@ cargo build --release
 
 El ejecutable optimizado se generará en:
 ```text
-target\release\roca-monitor.exe
+target\release\RocaMonitor.exe
 ```
 
 ---

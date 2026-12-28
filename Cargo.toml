@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Monitor ligero de sistema en la bandeja de Windows"
 
+[[bin]]
+name = "RocaMonitor"
+path = "src/main.rs"
+
 [dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
